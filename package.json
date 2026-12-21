@@ -1,0 +1,15 @@
+{
+  "name": "aigameria-economy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "AIGAMERIA Economy — the event-sourced earning ledger, Frontier Guide, quests, wallet and sponsor desk, with the RDR2-inspired Frontier design system.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "check": "for file in server/index.js server/util.js server/agents/llm.js server/economy.js server/economy/*.js site/economy/app.js scripts/economy-acceptance.mjs scripts/economy-users-stub.mjs tests/economy-api.test.js tests/economy-experience.test.js; do node --check \"$file\" || exit 1; done",
+    "test": "node --test tests/economy-api.test.js && node --test tests/economy-experience.test.js"
+  }
+}

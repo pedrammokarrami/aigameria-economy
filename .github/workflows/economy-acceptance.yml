@@ -1,0 +1,124 @@
+name: AIGAMERIA Economy acceptance
+
+# Drives the real economy page in Chromium at five device viewports and the
+# signed-in account pipeline (source → earning event → ledger → commission →
+# audit → page), against the real /api/economy on the same server. The users API
+# is the stand-in in scripts/economy-users-stub.mjs. Evidence, screenshots and
+# the acceptance report are committed back from the real outputs.
+
+on:
+  push:
+    branches: ['main']
+    paths:
+      - '.github/workflows/economy-acceptance.yml'
+      - 'scripts/economy-acceptance.mjs'
+      - 'scripts/economy-users-stub.mjs'
+      - 'site/economy/**'
+      - 'server/**'
+      - 'tests/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: aigameria-economy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out this branch
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check every script and run the API and static suites
+        run: |
+          for file in server/index.js server/util.js server/agents/llm.js server/economy.js server/economy/*.js site/economy/app.js scripts/economy-acceptance.mjs scripts/economy-users-stub.mjs tests/economy-api.test.js tests/economy-experience.test.js; do
+            node --check "$file"
+          done
+          node --test tests/economy-api.test.js
+          node --test tests/economy-experience.test.js
+
+      - name: Install Playwright Chromium (not saved to package.json)
+        run: |
+          npm install --no-save --no-package-lock playwright@1.66.0
+          npx playwright install --with-deps chromium
+
+      - name: Boot the users API stand-in and the economy server
+        run: |
+          rm -rf /tmp/aigameria-economy-data
+          nohup node scripts/economy-users-stub.mjs > /tmp/aigameria-users-stub.log 2>&1 &
+          stub=''
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8098/health > /dev/null; then stub=yes; break; fi
+            sleep 1
+          done
+          if [ -z "$stub" ]; then
+            echo 'the users API stand-in did not answer' >&2
+            cat /tmp/aigameria-users-stub.log >&2
+            exit 1
+          fi
+          DATA_DIR=/tmp/aigameria-economy-data PORT=8099 ECONOMY_USERS_API=http://127.0.0.1:8098 ECONOMY_SERVICE_KEY=ci-economy-service-key nohup node server/index.js > /tmp/aigameria-economy-server.log 2>&1 &
+          ready=''
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8099/api/health > /dev/null; then ready=yes; break; fi
+            sleep 1
+          done
+          if [ -z "$ready" ]; then
+            echo 'the economy server did not answer' >&2
+            cat /tmp/aigameria-economy-server.log >&2
+            exit 1
+          fi
+
+      - name: Run the real Chromium acceptance
+        env:
+          ECONOMY_SERVICE_KEY: ci-economy-service-key
+        run: node scripts/economy-acceptance.mjs http://127.0.0.1:8099 evidence
+
+      - name: Commit the evidence and the acceptance report
+        if: always() && github.actor != 'github-actions[bot]' && !contains(github.event.head_commit.message || '', '[economy-ci]')
+        run: |
+          git config user.name "economy-ci"
+          git config user.email "actions@users.noreply.github.com"
+          git add evidence docs/economy/ECONOMY_ACCEPTANCE.md 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "nothing new to commit"
+          else
+            git commit -m "chore(economy): the real Chromium acceptance run, evidence and report [economy-ci]"
+            for attempt in 1 2 3 4; do
+              if git push origin "HEAD:${GITHUB_REF_NAME}"; then break; fi
+              echo "push rejected, rebasing on the branch and retrying ($attempt)"
+              git pull --rebase -X ours origin "${GITHUB_REF_NAME}" || git rebase --abort || true
+            done
+          fi
+
+      - name: Upload the acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aigameria-economy-acceptance-${{ github.run_id }}
+          path: |
+            evidence
+            docs/economy/ECONOMY_ACCEPTANCE.md
+            /tmp/aigameria-economy-server.log
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Show the server log when the run failed
+        if: failure()
+        run: |
+          tail -n 80 /tmp/aigameria-economy-server.log || true
+          tail -n 40 /tmp/aigameria-users-stub.log || true
+
+      - name: Stop the server
+        if: always()
+        run: |
+          pkill -f 'scripts/economy-users-stub.mjs' || true
+          pkill -f 'server/index.js' || true
